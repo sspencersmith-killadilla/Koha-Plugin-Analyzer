@@ -1,0 +1,47 @@
+# Custom Perl::Critic profile for Koha plugin analysis
+# Focuses on security-relevant policies
+
+severity = 3
+
+# Enable all policies at severity 3+
+[BuiltinFunctions::ProhibitSleepViaSelect]
+severity = 4
+
+[BuiltinFunctions::ProhibitStringyEval]
+severity = 5
+
+[InputOutput::ProhibitTwoArgOpen]
+severity = 5
+
+[InputOutput::RequireCheckedOpen]
+severity = 4
+
+[Miscellanea::ProhibitTies]
+severity = 3
+
+[Modules::RequireExplicitPackage]
+severity = 4
+
+[Modules::RequireVersionVar]
+severity = 1
+
+[RegularExpressions::ProhibitComplexRegexes]
+severity = 2
+
+[Subroutines::ProhibitExcessComplexity]
+severity = 3
+
+[TestingAndDebugging::ProhibitNoStrict]
+severity = 5
+
+[TestingAndDebugging::ProhibitNoWarnings]
+severity = 4
+
+[ValuesAndExpressions::ProhibitMagicNumbers]
+severity = 1
+
+[Variables::ProhibitUnusedVariables]
+severity = 3
+
+[Variables::RequireLexicalLoopIterators]
+severity = 4

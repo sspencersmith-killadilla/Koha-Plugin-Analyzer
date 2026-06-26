@@ -10,6 +10,8 @@ servers:
 tags:
   - name: health
     description: Health operations
+  - name: analyze
+    description: Koha plugin analysis operations
 paths:
   /healthz:
     get:
@@ -24,6 +26,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
+
+  /analyze:
+    post:
+      operationId: analyzePlugin
+      tags: [analyze]
+      summary: Analyze a Koha plugin file
+      description: Upload a .pm or .zip Koha plugin file. Runs perlcritic static analysis and an AI-powered Koha security review concurrently.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/PluginUpload"
+      responses:
+        "200":
+          description: Analysis results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnalysisResult"
+        "400":
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
 components:
   schemas:
     HealthStatus:
@@ -34,3 +69,120 @@ components:
       required:
         - status
 
+    PluginUpload:
+      type: object
+      properties:
+        file:
+          type: string
+          description: "Plugin file (.pm or .zip) as multipart/form-data"
+      required:
+        - file
+
+    PerlCriticFinding:
+      type: object
+      properties:
+        severity:
+          type: integer
+          description: "Severity level 1-5 (5=brutal, 1=gentle)"
+        policy:
+          type: string
+          description: "Perl::Critic policy name"
+        description:
+          type: string
+          description: "Human-readable description of the violation"
+        line:
+          type: integer
+          description: "Line number of the violation"
+        column:
+          type: integer
+          description: "Column number of the violation"
+        filename:
+          type: string
+          description: "Source file name"
+      required:
+        - severity
+        - policy
+        - description
+        - line
+        - column
+        - filename
+
+    AiSecurityFinding:
+      type: object
+      properties:
+        severity:
+          type: string
+          enum: [critical, high, medium, low, info]
+        category:
+          type: string
+          description: "Vulnerability category (e.g. SQL Injection, Missing Auth)"
+        description:
+          type: string
+          description: "Detailed description of the security issue"
+        snippet:
+          type: ["string", "null"]
+          description: "Relevant code snippet if available"
+        recommendation:
+          type: string
+          description: "How to fix the issue"
+        line:
+          type: ["integer", "null"]
+          description: "Approximate line number if determinable"
+      required:
+        - severity
+        - category
+        - description
+        - recommendation
+
+    FileAnalysis:
+      type: object
+      properties:
+        filename:
+          type: string
+        perlcritic:
+          type: array
+          items:
+            $ref: "#/components/schemas/PerlCriticFinding"
+        aiReview:
+          type: array
+          items:
+            $ref: "#/components/schemas/AiSecurityFinding"
+        aiSummary:
+          type: string
+          description: "Overall AI security assessment summary for this file"
+        perlcriticRaw:
+          type: string
+          description: "Raw perlcritic output"
+      required:
+        - filename
+        - perlcritic
+        - aiReview
+        - aiSummary
+        - perlcriticRaw
+
+    AnalysisResult:
+      type: object
+      properties:
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/FileAnalysis"
+        totalPerlcriticFindings:
+          type: integer
+        totalAiFindings:
+          type: integer
+        uploadedFilename:
+          type: string
+      required:
+        - files
+        - totalPerlcriticFindings
+        - totalAiFindings
+        - uploadedFilename
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+      required:
+        - error
