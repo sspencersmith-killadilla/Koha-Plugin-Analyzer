@@ -36,6 +36,41 @@ const PROFILE_PATH = path.resolve(
   "../../custom_perlcriticrc"
 );
 
+// Per-policy severity overrides used when building a dynamic profile
+const POLICY_SEVERITIES: Record<string, number> = {
+  "BuiltinFunctions::ProhibitSleepViaSelect": 4,
+  "BuiltinFunctions::ProhibitStringyEval": 5,
+  "InputOutput::ProhibitTwoArgOpen": 5,
+  "InputOutput::RequireCheckedOpen": 4,
+  "Miscellanea::ProhibitTies": 3,
+  "Modules::RequireExplicitPackage": 4,
+  "Modules::RequireVersionVar": 1,
+  "RegularExpressions::ProhibitComplexRegexes": 2,
+  "Subroutines::ProhibitExcessComplexity": 3,
+  "TestingAndDebugging::ProhibitNoStrict": 5,
+  "TestingAndDebugging::ProhibitNoWarnings": 4,
+  "ValuesAndExpressions::ProhibitMagicNumbers": 1,
+  "Variables::ProhibitUnusedVariables": 3,
+  "Variables::RequireLexicalLoopIterators": 4,
+};
+
+function buildPerlcriticrc(minSeverity: number, disabledPolicies: string[]): string {
+  let content = `# Auto-generated Perl::Critic profile\nseverity = ${minSeverity}\n\n`;
+  for (const [policy, severity] of Object.entries(POLICY_SEVERITIES)) {
+    if (!disabledPolicies.includes(policy)) {
+      content += `[${policy}]\nseverity = ${severity}\n\n`;
+    }
+  }
+  return content;
+}
+
+function writeTempProfile(minSeverity: number, disabledPolicies: string[]): string {
+  const content = buildPerlcriticrc(minSeverity, disabledPolicies);
+  const tmpPath = path.join(os.tmpdir(), `perlcriticrc-${Date.now()}-${process.pid}`);
+  fs.writeFileSync(tmpPath, content, "utf-8");
+  return tmpPath;
+}
+
 interface PerlCriticFinding {
   severity: number;
   policy: string;
@@ -131,12 +166,12 @@ function parsePerlCriticOutput(
 
 async function runPerlCritic(
   filePath: string,
-  filename: string
+  filename: string,
+  customProfilePath?: string
 ): Promise<{ findings: PerlCriticFinding[]; raw: string }> {
   try {
-    const profileArg = fs.existsSync(PROFILE_PATH)
-      ? ["--profile", PROFILE_PATH]
-      : [];
+    const resolvedProfile = customProfilePath ?? (fs.existsSync(PROFILE_PATH) ? PROFILE_PATH : null);
+    const profileArg = resolvedProfile ? ["--profile", resolvedProfile] : [];
 
     const { stdout, stderr } = await execFileAsync(
       "perlcritic",
@@ -267,6 +302,7 @@ function extractPmFiles(
 }
 
 // POST /analyze/static — perlcritic only (fast, ~1-3s)
+// Accepts optional form fields: severity (1-5), disabledPolicies (JSON array of policy names)
 router.post(
   "/analyze/static",
   upload.single("file"),
@@ -279,6 +315,22 @@ router.post(
     const uploadedFilename = req.file.originalname;
     const uploadPath = req.file.path;
     let tempDirsToClean: string[] = [];
+    let dynamicProfilePath: string | undefined;
+
+    // Parse customization fields
+    const rawSeverity = parseInt(String(req.body?.severity ?? ""), 10);
+    const minSeverity = rawSeverity >= 1 && rawSeverity <= 5 ? rawSeverity : null;
+
+    let disabledPolicies: string[] = [];
+    try {
+      const raw = req.body?.disabledPolicies;
+      if (raw) disabledPolicies = JSON.parse(raw);
+    } catch {}
+
+    // If any customization was sent, generate a dynamic profile
+    if (minSeverity !== null || disabledPolicies.length > 0) {
+      dynamicProfilePath = writeTempProfile(minSeverity ?? 3, disabledPolicies);
+    }
 
     try {
       const pmFiles = extractPmFiles(uploadPath, uploadedFilename);
@@ -296,7 +348,7 @@ router.post(
 
       const fileResults = await Promise.all(
         pmFiles.map(async ({ filePath, filename }) => {
-          const result = await runPerlCritic(filePath, filename);
+          const result = await runPerlCritic(filePath, filename, dynamicProfilePath);
           return { filename, perlcritic: result.findings, perlcriticRaw: result.raw };
         })
       );
@@ -309,6 +361,7 @@ router.post(
       res.status(500).json({ error: err.message ?? "Internal server error" });
     } finally {
       try { fs.unlinkSync(uploadPath); } catch {}
+      if (dynamicProfilePath) { try { fs.unlinkSync(dynamicProfilePath); } catch {} }
       for (const dir of tempDirsToClean) {
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
       }

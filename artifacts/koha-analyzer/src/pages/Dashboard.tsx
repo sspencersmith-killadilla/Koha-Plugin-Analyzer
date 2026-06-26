@@ -1,8 +1,10 @@
 import { useState, useCallback } from "react";
 import { UploadZone } from "@/components/UploadZone";
 import { AnalysisResults } from "@/components/AnalysisResults";
+import { SettingsPanel } from "@/components/SettingsPanel";
 import { Shield, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { usePerlcriticSettings } from "@/hooks/usePerlcriticSettings";
 
 export interface StaticFileResult {
   filename: string;
@@ -43,6 +45,9 @@ export interface SecurityReviewData {
 }
 
 export default function Dashboard() {
+  const { settings, setSeverity, toggleGroup, reset, disabledPolicies, activeGroupCount } =
+    usePerlcriticSettings();
+
   const [uploadedFilename, setUploadedFilename] = useState<string | null>(null);
 
   const [staticData, setStaticData] = useState<StaticAnalysisData | null>(null);
@@ -66,64 +71,68 @@ export default function Dashboard() {
     setSecurityError(null);
   };
 
-  const handleFileSelected = useCallback(async (file: File) => {
-    setUploadedFilename(file.name);
-    setStaticData(null);
-    setStaticError(null);
-    setSecurityData(null);
-    setSecurityError(null);
-    setStaticLoading(true);
-    setSecurityLoading(true);
+  const handleFileSelected = useCallback(
+    async (file: File) => {
+      setUploadedFilename(file.name);
+      setStaticData(null);
+      setStaticError(null);
+      setSecurityData(null);
+      setSecurityError(null);
+      setStaticLoading(true);
+      setSecurityLoading(true);
 
-    const base = import.meta.env.BASE_URL;
+      const base = import.meta.env.BASE_URL;
 
-    // Fire both requests in parallel — each panel resolves independently
-    const fetchStatic = async () => {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        const response = await fetch(`${base}api/analyze/static`, {
-          method: "POST",
-          body: formData,
-        });
-        if (!response.ok) {
-          const err = await response.json();
-          throw new Error(err.error || "Static analysis failed");
+      const fetchStatic = async () => {
+        try {
+          const formData = new FormData();
+          formData.append("file", file);
+          formData.append("severity", String(settings.minSeverity));
+          formData.append("disabledPolicies", JSON.stringify(disabledPolicies));
+
+          const response = await fetch(`${base}api/analyze/static`, {
+            method: "POST",
+            body: formData,
+          });
+          if (!response.ok) {
+            const err = await response.json();
+            throw new Error(err.error || "Static analysis failed");
+          }
+          const data: StaticAnalysisData = await response.json();
+          setStaticData(data);
+        } catch (err: any) {
+          setStaticError(err.message || "Static analysis failed");
+        } finally {
+          setStaticLoading(false);
         }
-        const data: StaticAnalysisData = await response.json();
-        setStaticData(data);
-      } catch (err: any) {
-        setStaticError(err.message || "Static analysis failed");
-      } finally {
-        setStaticLoading(false);
-      }
-    };
+      };
 
-    const fetchSecurity = async () => {
-      try {
-        const formData = new FormData();
-        formData.append("file", file);
-        const response = await fetch(`${base}api/analyze/security`, {
-          method: "POST",
-          body: formData,
-        });
-        if (!response.ok) {
-          const err = await response.json();
-          throw new Error(err.error || "Security review failed");
+      const fetchSecurity = async () => {
+        try {
+          const formData = new FormData();
+          formData.append("file", file);
+          const response = await fetch(`${base}api/analyze/security`, {
+            method: "POST",
+            body: formData,
+          });
+          if (!response.ok) {
+            const err = await response.json();
+            throw new Error(err.error || "Security review failed");
+          }
+          const data: SecurityReviewData = await response.json();
+          setSecurityData(data);
+        } catch (err: any) {
+          setSecurityError(err.message || "Security review failed");
+        } finally {
+          setSecurityLoading(false);
         }
-        const data: SecurityReviewData = await response.json();
-        setSecurityData(data);
-      } catch (err: any) {
-        setSecurityError(err.message || "Security review failed");
-      } finally {
-        setSecurityLoading(false);
-      }
-    };
+      };
 
-    // Fire both without awaiting — intentionally parallel
-    fetchStatic();
-    fetchSecurity();
-  }, []);
+      fetchStatic();
+      fetchSecurity();
+    },
+    [settings, disabledPolicies]
+  );
 
   return (
     <div className="min-h-screen bg-background">
@@ -131,7 +140,14 @@ export default function Dashboard() {
         <div className="container mx-auto px-4 h-16 flex items-center gap-2">
           <Shield className="h-6 w-6 text-primary" />
           <h1 className="font-bold text-lg tracking-tight">Koha Plugin Analyzer</h1>
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-2">
+            <SettingsPanel
+              settings={settings}
+              activeGroupCount={activeGroupCount}
+              onSeverityChange={setSeverity}
+              onToggleGroup={toggleGroup}
+              onReset={reset}
+            />
             {(hasResults || isAnalyzing) && (
               <Button variant="outline" size="sm" onClick={handleReset}>
                 <RefreshCw className="h-4 w-4 mr-2" />
@@ -148,7 +164,8 @@ export default function Dashboard() {
             <div className="text-center mb-8">
               <h2 className="text-3xl font-bold mb-3 tracking-tight">Plugin Security Audit</h2>
               <p className="text-muted-foreground text-lg">
-                Upload a Koha plugin to receive a comprehensive static analysis and AI security review.
+                Upload a Koha plugin to receive a comprehensive static analysis and AI security
+                review.
               </p>
             </div>
             <UploadZone onFileSelected={handleFileSelected} />
