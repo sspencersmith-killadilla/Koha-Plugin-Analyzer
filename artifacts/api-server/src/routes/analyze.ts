@@ -20,7 +20,7 @@ const upload = multer({
       cb(null, `${unique}-${file.originalname}`);
     },
   }),
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname).toLowerCase();
     if (ext === ".pm" || ext === ".zip") {
@@ -62,6 +62,30 @@ interface FileAnalysis {
   perlcriticRaw: string;
 }
 
+// Safe zip extraction — validates every entry path stays within tempDir (zip-slip prevention)
+function safeExtract(zip: AdmZip, tempDir: string): void {
+  const realTempDir = fs.realpathSync(tempDir);
+  const sep = path.sep;
+
+  for (const entry of zip.getEntries()) {
+    if (entry.isDirectory) continue;
+
+    // Normalize separators and strip leading slashes / parent traversal sequences
+    const normalized = entry.entryName.replace(/\\/g, "/");
+    const resolved = path.resolve(realTempDir, normalized);
+
+    // Resolved path must be inside tempDir
+    if (resolved !== realTempDir && !resolved.startsWith(realTempDir + sep)) {
+      throw new Error(
+        `Zip entry "${entry.entryName}" would extract outside the temp directory. Aborting.`
+      );
+    }
+
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(resolved, entry.getData());
+  }
+}
+
 function parsePerlCriticOutput(
   output: string,
   filename: string
@@ -71,13 +95,9 @@ function parsePerlCriticOutput(
     return findings;
   }
 
-  // perlcritic output format:
-  // <policy> at line <line>, column <column>. <description> (Severity: <N>)
-  // or verbose format
   const lines = output.split("\n").filter((l) => l.trim());
 
   for (const line of lines) {
-    // Match patterns like: PolicyName at line 10, column 5. Description. (Severity: 3)
     const match = line.match(
       /^(.+?)\s+at\s+line\s+(\d+),\s+column\s+(\d+)\.\s+(.*?)\s*\(Severity:\s*(\d+)\)/
     );
@@ -92,7 +112,6 @@ function parsePerlCriticOutput(
       });
       continue;
     }
-    // Alternative: description :: policy at line N, column N.
     const altMatch = line.match(
       /^(.*?)\s+::\s+(.+?)\s+at\s+line\s+(\d+),\s+column\s+(\d+)/
     );
@@ -115,7 +134,6 @@ async function runPerlCritic(
   filename: string
 ): Promise<{ findings: PerlCriticFinding[]; raw: string }> {
   try {
-    // Check if profile exists, fall back to default if not
     const profileArg = fs.existsSync(PROFILE_PATH)
       ? ["--profile", PROFILE_PATH]
       : [];
@@ -132,7 +150,6 @@ async function runPerlCritic(
       raw: rawOutput || "source OK",
     };
   } catch (err: any) {
-    // perlcritic exits non-zero when violations found — that's normal
     const rawOutput = (err.stdout || "") + (err.stderr || "");
     if (rawOutput) {
       return {
@@ -148,7 +165,7 @@ async function runAiSecurityReview(
   code: string,
   filename: string
 ): Promise<{ findings: AiSecurityFinding[]; summary: string }> {
-  const systemPrompt = `You are an expert Koha ILS security auditor specializing in Perl code review. 
+  const systemPrompt = `You are an expert Koha ILS security auditor specializing in Perl code review.
 You analyze Koha plugin code for security vulnerabilities specific to the Koha library management system.
 
 Focus on these Koha-specific vulnerability patterns:
@@ -181,7 +198,7 @@ Return your analysis as a valid JSON object with this structure:
 Be thorough but only report genuine security issues. If the code is secure, return empty findings with a positive summary.`;
 
   const response = await openai.chat.completions.create({
-    model: "gpt-5.4",
+    model: "gpt-4o",
     max_completion_tokens: 8192,
     messages: [
       { role: "system", content: systemPrompt },
@@ -198,8 +215,7 @@ Be thorough but only report genuine security issues. If the code is secure, retu
     const parsed = JSON.parse(content);
     return {
       findings: parsed.findings ?? [],
-      summary:
-        parsed.summary ?? "AI security review completed.",
+      summary: parsed.summary ?? "AI security review completed.",
     };
   } catch {
     return {
@@ -222,7 +238,7 @@ function extractPmFiles(
   if (ext === ".zip") {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "koha-zip-"));
     const zip = new AdmZip(uploadPath);
-    zip.extractAllTo(tempDir, true);
+    safeExtract(zip, tempDir);
 
     const pmFiles: Array<{ filePath: string; filename: string; tempDir?: string }> = [];
 
@@ -250,6 +266,108 @@ function extractPmFiles(
   return [];
 }
 
+// POST /analyze/static — perlcritic only (fast, ~1-3s)
+router.post(
+  "/analyze/static",
+  upload.single("file"),
+  async (req, res) => {
+    if (!req.file) {
+      res.status(400).json({ error: "No file uploaded. Please upload a .pm or .zip file." });
+      return;
+    }
+
+    const uploadedFilename = req.file.originalname;
+    const uploadPath = req.file.path;
+    let tempDirsToClean: string[] = [];
+
+    try {
+      const pmFiles = extractPmFiles(uploadPath, uploadedFilename);
+
+      if (pmFiles.length === 0) {
+        res.status(400).json({ error: "No .pm files found in the uploaded archive." });
+        return;
+      }
+
+      for (const f of pmFiles) {
+        if (f.tempDir && !tempDirsToClean.includes(f.tempDir)) {
+          tempDirsToClean.push(f.tempDir);
+        }
+      }
+
+      const fileResults = await Promise.all(
+        pmFiles.map(async ({ filePath, filename }) => {
+          const result = await runPerlCritic(filePath, filename);
+          return { filename, perlcritic: result.findings, perlcriticRaw: result.raw };
+        })
+      );
+
+      const totalFindings = fileResults.reduce((sum, f) => sum + f.perlcritic.length, 0);
+
+      res.json({ files: fileResults, totalFindings, uploadedFilename });
+    } catch (err: any) {
+      console.error("Static analysis error:", err);
+      res.status(500).json({ error: err.message ?? "Internal server error" });
+    } finally {
+      try { fs.unlinkSync(uploadPath); } catch {}
+      for (const dir of tempDirsToClean) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+);
+
+// POST /analyze/security — AI review only (~5-15s)
+router.post(
+  "/analyze/security",
+  upload.single("file"),
+  async (req, res) => {
+    if (!req.file) {
+      res.status(400).json({ error: "No file uploaded. Please upload a .pm or .zip file." });
+      return;
+    }
+
+    const uploadedFilename = req.file.originalname;
+    const uploadPath = req.file.path;
+    let tempDirsToClean: string[] = [];
+
+    try {
+      const pmFiles = extractPmFiles(uploadPath, uploadedFilename);
+
+      if (pmFiles.length === 0) {
+        res.status(400).json({ error: "No .pm files found in the uploaded archive." });
+        return;
+      }
+
+      for (const f of pmFiles) {
+        if (f.tempDir && !tempDirsToClean.includes(f.tempDir)) {
+          tempDirsToClean.push(f.tempDir);
+        }
+      }
+
+      const fileResults = await Promise.all(
+        pmFiles.map(async ({ filePath, filename }) => {
+          const code = fs.readFileSync(filePath, "utf-8");
+          const result = await runAiSecurityReview(code, filename);
+          return { filename, aiReview: result.findings, aiSummary: result.summary };
+        })
+      );
+
+      const totalFindings = fileResults.reduce((sum, f) => sum + f.aiReview.length, 0);
+
+      res.json({ files: fileResults, totalFindings, uploadedFilename });
+    } catch (err: any) {
+      console.error("Security review error:", err);
+      res.status(500).json({ error: err.message ?? "Internal server error" });
+    } finally {
+      try { fs.unlinkSync(uploadPath); } catch {}
+      for (const dir of tempDirsToClean) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+);
+
+// POST /analyze — combined endpoint (backwards compat)
 router.post(
   "/analyze",
   upload.single("file"),
@@ -271,24 +389,19 @@ router.post(
         return;
       }
 
-      // Collect temp dirs for cleanup
       for (const f of pmFiles) {
         if (f.tempDir && !tempDirsToClean.includes(f.tempDir)) {
           tempDirsToClean.push(f.tempDir);
         }
       }
 
-      // Run perlcritic + AI review for all files concurrently
       const fileResults = await Promise.all(
         pmFiles.map(async ({ filePath, filename }): Promise<FileAnalysis> => {
           const code = fs.readFileSync(filePath, "utf-8");
-
-          // Run perlcritic and AI review concurrently
           const [perlcriticResult, aiResult] = await Promise.all([
             runPerlCritic(filePath, filename),
             runAiSecurityReview(code, filename),
           ]);
-
           return {
             filename,
             perlcritic: perlcriticResult.findings,
@@ -299,34 +412,17 @@ router.post(
         })
       );
 
-      const totalPerlcriticFindings = fileResults.reduce(
-        (sum, f) => sum + f.perlcritic.length,
-        0
-      );
-      const totalAiFindings = fileResults.reduce(
-        (sum, f) => sum + f.aiReview.length,
-        0
-      );
+      const totalPerlcriticFindings = fileResults.reduce((sum, f) => sum + f.perlcritic.length, 0);
+      const totalAiFindings = fileResults.reduce((sum, f) => sum + f.aiReview.length, 0);
 
-      res.json({
-        files: fileResults,
-        totalPerlcriticFindings,
-        totalAiFindings,
-        uploadedFilename,
-      });
+      res.json({ files: fileResults, totalPerlcriticFindings, totalAiFindings, uploadedFilename });
     } catch (err: any) {
       console.error("Analysis error:", err);
       res.status(500).json({ error: err.message ?? "Internal server error" });
     } finally {
-      // Clean up uploaded file
-      try {
-        fs.unlinkSync(uploadPath);
-      } catch {}
-      // Clean up extracted zip dirs
+      try { fs.unlinkSync(uploadPath); } catch {}
       for (const dir of tempDirsToClean) {
-        try {
-          fs.rmSync(dir, { recursive: true, force: true });
-        } catch {}
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
       }
     }
   }
